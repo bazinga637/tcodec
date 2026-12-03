@@ -1,27 +1,30 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Span {
-    pub line: usize,
-    pub column: usize,
-}
-
 #[derive(Debug, Clone)]
 pub struct Token {
     pub value: String,
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub file_id: usize,
+    pub line: usize,
+    pub column: usize,
+}
+
 pub struct Lexer {
     chars: Vec<char>,
     index: usize,
+    file_id: usize,
     line: usize,
     column: usize,
 }
 
 impl Lexer {
-    pub fn new(source_code: String) -> Self {
+    pub fn new(source_code: String, file_id: usize) -> Self {
         Lexer {
             chars: source_code.chars().collect(),
             index: 0,
+            file_id,
             line: 1,
             column: 1,
         }
@@ -29,11 +32,11 @@ impl Lexer {
 
     fn error(&self, message: &str, span: Span) -> crate::AppError {
         crate::AppError::LexicalError {
-            line: span.line,
-            column: span.column,
+            span,
             message: message.to_string(),
         }
     }
+
     // see current token without consuming it
     fn peek(&self) -> Option<char> {
         self.chars.get(self.index).copied()
@@ -65,7 +68,11 @@ impl Lexer {
 
         let mut tokens: Vec<Token> = vec![];
         let mut current_str = String::new();
-        let mut word_start_span = Span { line: 1, column: 1 };
+        let mut word_start_span = Span {
+            line: 1,
+            column: 1,
+            file_id: self.file_id,
+        };
 
         while let Some(c) = self.peek() {
             // handle comments ('//')
@@ -95,6 +102,7 @@ impl Lexer {
                 let op_span = Span {
                     line: self.line,
                     column: self.column,
+                    file_id: self.file_id,
                 };
                 let first = self.advance().unwrap();
                 let second = self.advance().unwrap();
@@ -110,6 +118,7 @@ impl Lexer {
                 let slash_span = Span {
                     line: self.line,
                     column: self.column,
+                    file_id: self.file_id,
                 };
                 self.advance();
                 tokens.push(Token {
@@ -145,6 +154,7 @@ impl Lexer {
                 let string_start_span = Span {
                     line: self.line,
                     column: self.column,
+                    file_id: self.file_id,
                 };
                 let quote_char = self.advance().unwrap();
                 let mut string_literal = String::new();
@@ -191,6 +201,7 @@ impl Lexer {
                 let comparison_start_span = Span {
                     line: self.line,
                     column: self.column,
+                    file_id: self.file_id,
                 };
                 let starting_char = self.advance().unwrap();
                 let mut sequence = starting_char.to_string();
@@ -219,6 +230,7 @@ impl Lexer {
                 let andor_start_span = Span {
                     line: self.line,
                     column: self.column,
+                    file_id: self.file_id,
                 };
 
                 let andor_operator = if self.peek_next() == Some(c) {
@@ -235,6 +247,29 @@ impl Lexer {
                 tokens.push(Token {
                     value: andor_operator,
                     span: andor_start_span,
+                });
+                continue;
+            }
+
+            // Handle double colon '::' for static methods & enum variants
+            if c == ':' && self.peek_next() == Some(':') {
+                if !current_str.is_empty() {
+                    tokens.push(Token {
+                        value: current_str.clone(),
+                        span: word_start_span,
+                    });
+                    current_str.clear();
+                }
+                let span = Span {
+                    line: self.line,
+                    column: self.column,
+                    file_id: self.file_id,
+                };
+                self.advance();
+                self.advance();
+                tokens.push(Token {
+                    value: "::".to_string(),
+                    span,
                 });
                 continue;
             }
@@ -263,6 +298,7 @@ impl Lexer {
                 let symbol_span = Span {
                     line: self.line,
                     column: self.column,
+                    file_id: self.file_id,
                 };
                 let sym = self.advance().unwrap();
 
@@ -280,6 +316,7 @@ impl Lexer {
                 word_start_span = Span {
                     line: self.line,
                     column: self.column,
+                    file_id: self.file_id,
                 };
             }
 

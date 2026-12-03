@@ -40,10 +40,17 @@ pub enum Statement {
         else_branch: Option<Box<StatementNode>>, // Optional 'else'
     },
 
+    Match {
+        target: ExpressionNode,
+        cases: Vec<MatchCase>,
+        default_branch: Option<Box<StatementNode>>,
+    },
+
     // fn name(a, b) { body }
     FunctionDeclaration {
         name: String,
-        params: Vec<ExpressionNode>,
+        return_type: String,
+        params: Vec<Param>,
         body: Vec<StatementNode>,
     },
 
@@ -56,16 +63,36 @@ pub enum Statement {
     // continue
     Continue,
 
+    Import(String),
+
     // { stmt1; stmt2; }
     Block(Vec<StatementNode>),
 
     // A standalone expression acting as a statement (e.g., calling print(x);)
     Expression(ExpressionNode),
 
-    Match {
+    StructDeclaration {
+        name: String,
+        fields: Vec<(String, String)>, // (field_name, field_type)
+    },
+    ImplBlock {
+        target_type: String,
+        methods: Vec<StatementNode>, // Reuse Statement::FunctionDeclaration
+    },
+    EnumDeclaration {
+        name: String,
+        variants: Vec<(String, Vec<String>)>, // (VariantName, [PayloadTypes])
+    },
+    FieldAssignment {
         target: ExpressionNode,
-        cases: Vec<MatchCase>,
-        default_branch: Option<Box<StatementNode>>,
+        field: String,
+        value: ExpressionNode,
+    },
+    CompoundFieldAssignment {
+        target: ExpressionNode,
+        field: String,
+        operator: CompoundOperator,
+        value: ExpressionNode,
     },
 }
 
@@ -83,7 +110,6 @@ pub enum Expression {
     // Accessing a variable by name (e.g., x)
     Variable {
         name: String,
-        is_mutable: bool,
     },
 
     // Clean property tracking (e.g., standard_list . append)
@@ -128,6 +154,16 @@ pub enum Expression {
         item_name: String,
         iterable: Box<ExpressionNode>,
         body: Box<StatementNode>,
+    },
+
+    StructInit {
+        name: String,
+        fields: Vec<(String, ExpressionNode)>,
+    },
+
+    Path {
+        target: String,
+        member: String,
     },
 }
 
@@ -185,6 +221,14 @@ pub struct StatementNode {
     pub kind: Statement, // The actual enum (VarDeclaration, If, While, etc.)
 }
 
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub param_type: String,
+    pub is_mutable: bool,
+    pub span: Span,
+}
+
 #[derive(Debug)]
 pub struct Program {
     pub body: Vec<StatementNode>, // A flat list of top-level statements
@@ -205,8 +249,7 @@ impl Parser {
 
     fn error(&self, message: &str, span: Span) -> crate::AppError {
         crate::AppError::SyntaxError {
-            line: span.line,
-            column: span.column,
+            span,
             message: message.to_string(),
         }
     }
@@ -237,10 +280,11 @@ impl Parser {
             .map(|t| t.span)
             .unwrap_or_else(|| {
                 // Fallback for EOF: use the span of the very last token if available
-                self.tokens
-                    .last()
-                    .map(|t| t.span)
-                    .unwrap_or(Span { line: 1, column: 1 })
+                self.tokens.last().map(|t| t.span).unwrap_or(Span {
+                    file_id: 0,
+                    line: 1,
+                    column: 1,
+                })
             })
     }
 
@@ -273,6 +317,17 @@ impl Parser {
         Ok(Program { body })
     }
 
+    fn parse_type_annotation(&mut self) -> Result<String, crate::AppError> {
+        let mut base = self.advance_or_err("Expected type name")?.value;
+
+        while self.match_token("[") {
+            self.expect_token("]", "Expected ']' to close array type")?;
+            base.push_str("[]");
+        }
+
+        Ok(base)
+    }
+
     pub fn parse_statement(&mut self) -> Result<StatementNode, crate::AppError> {
         if let Some(token) = self.peek() {
             match token {
@@ -283,6 +338,10 @@ impl Parser {
                 "return" => self.parse_return_statement(),
                 "break" => self.parse_break_statement(),
                 "continue" => self.parse_continue_statement(),
+                "struct" => self.parse_struct_declaration(),
+                "impl" => self.parse_impl_block(),
+                "enum" => self.parse_enum_declaration(),
+                "import" => self.parse_import_statement(),
                 "{" => self.parse_block_statement(),
                 _ => self.parse_expression_statement(),
             }
@@ -294,45 +353,31 @@ impl Parser {
         }
     }
 
-    // parses variable declarations ( let variable = value )
+    // Parses: let x = 5  |  let mut items: int[] = []
     fn parse_var_declaration(&mut self) -> Result<StatementNode, crate::AppError> {
-        let start_span: Span = self.peek_span(); // Grab the exact position of "let"
+        let start_span: Span = self.peek_span();
         self.advance(); // consume "let"
 
-        // assumed not mutable by default, is changed to true if 'mut' keyword is present after 'let'
-        let mut is_mutable: bool = false;
-
-        if self.peek() == Some("mut") {
+        let mut is_mutable = false;
+        if self.match_token("mut") {
             is_mutable = true;
-            self.advance();
         }
 
-        // gets variable name
-        let name_token: Token = self.advance_or_err("Expected variable name after 'let'")?;
-        let name: String = name_token.value;
+        let name = self
+            .advance_or_err("Expected variable name after 'let'")?
+            .value;
 
-        // assumes variable type as 'Undeclared' unless typed after ':' ( let variable: type = value)
-        let mut var_type: String = "Undeclared".to_string();
+        let var_type = if self.match_token(":") {
+            self.parse_type_annotation()?
+        } else {
+            "".to_string() // Inferred statically by TypeChecker
+        };
 
-        if self.peek() == Some(":") {
-            self.advance(); // consume ":"
-            let mut type_tokens = Vec::new();
-
-            // Consume tokens until we find the assignment operator '='
-            while let Some(tok) = self.peek() {
-                if tok == "=" {
-                    break;
-                }
-                type_tokens.push(self.advance().unwrap().value);
-            }
-            var_type = type_tokens.join(""); // Merges "List", "[", "int", "]" into "List[int]"
-        }
-
-        self.expect_token("=", "Expected '=' after variable name")?;
+        self.expect_token("=", "Expected '=' after variable declaration")?;
         let initializer = self.parse()?;
 
         Ok(StatementNode {
-            span: start_span, // Assign the dynamic starting position
+            span: start_span,
             kind: Statement::VarDeclaration {
                 name,
                 var_type,
@@ -362,6 +407,79 @@ impl Parser {
                 condition,
                 then_branch,
                 else_branch,
+            },
+        })
+    }
+
+    // Parses: fn add(a: int, mut b: int[]) -> int { ... }  or  fn main() { ... }
+    fn parse_function_declaration(&mut self) -> Result<StatementNode, crate::AppError> {
+        let start_span: Span = self.peek_span();
+        self.advance(); // consume "fn"
+
+        let name: String = self.advance_or_err("Expected function name")?.value;
+        self.expect_token("(", "Expected '(' after function name")?;
+
+        let mut params: Vec<Param> = Vec::new();
+
+        if self.peek() != Some(")") {
+            loop {
+                let param_span = self.peek_span();
+                let mut is_mutable = false;
+
+                if self.match_token("mut") {
+                    is_mutable = true;
+                }
+
+                let param_name = self.advance_or_err("Expected parameter name")?.value;
+                let param_type = if param_name == "self" {
+                    "Self".to_string()
+                } else {
+                    self.expect_token(
+                        ":",
+                        "Expected ':' and type annotation after parameter name",
+                    )?;
+                    self.parse_type_annotation()?
+                };
+
+                params.push(Param {
+                    name: param_name,
+                    param_type,
+                    is_mutable,
+                    span: param_span,
+                });
+
+                if !self.match_token(",") {
+                    break;
+                }
+            }
+        }
+
+        self.expect_token(")", "Expected ')' after parameter list")?;
+
+        let return_type = if self.match_token("-") {
+            self.expect_token(">", "Expected '>' after '-' for return type arrow '->'")?;
+            self.parse_type_annotation()?
+        } else {
+            "void".to_string()
+        };
+
+        if self.peek() != Some("{") {
+            return Err(self.error("Expected '{' to open function body", self.peek_span()));
+        }
+
+        let body_stmt = self.parse_statement()?;
+        let body = match body_stmt.kind {
+            Statement::Block(statements) => statements,
+            _ => unreachable!(),
+        };
+
+        Ok(StatementNode {
+            span: start_span,
+            kind: Statement::FunctionDeclaration {
+                name,
+                return_type,
+                params,
+                body,
             },
         })
     }
@@ -416,72 +534,6 @@ impl Parser {
                 cases,
                 default_branch,
             },
-        })
-    }
-
-    // Parses: fn my_func ( mut a : Type , b ) { ... }
-    fn parse_function_declaration(&mut self) -> Result<StatementNode, crate::AppError> {
-        let start_span: Span = self.peek_span();
-        self.advance(); // consume "fn"
-
-        let name: String = self
-            .advance_or_err("Expected function name after 'fn'")?
-            .value;
-        self.expect_token("(", "Expected '(' after function name")?;
-
-        let mut params: Vec<ExpressionNode> = Vec::new();
-
-        if self.peek() != Some(")") {
-            loop {
-                let mut is_mutable: bool = false;
-
-                if self.peek() == Some("mut") {
-                    is_mutable = true;
-                    self.advance();
-                }
-                let param_name: String = self.advance_or_err("Expected parameter name")?.value;
-
-                // 3. Skip type annotations if a colon ':' is present
-                if self.match_token(":") {
-                    // Keep consuming tokens until we see a ',' or ')'
-                    while let Some(token) = self.peek() {
-                        if token == "," || token == ")" {
-                            break;
-                        }
-                        self.advance(); // consume type tokens like "List[int]"
-                    }
-                }
-                let param: ExpressionNode = ExpressionNode {
-                    span: start_span,
-                    kind: Expression::Variable {
-                        name: param_name,
-                        is_mutable,
-                    },
-                };
-                params.push(param);
-
-                // break if there's no comma separating the next parameter
-                if !self.match_token(",") {
-                    break;
-                }
-            }
-        }
-
-        self.expect_token(")", "Expected ')' after parameter list")?;
-
-        if self.peek() != Some("{") {
-            return Err(self.error("Expected '{' to open function body", self.peek_span()));
-        }
-
-        let body_stmt = self.parse_statement()?;
-        let body = match body_stmt.kind {
-            Statement::Block(statements) => statements,
-            _ => unreachable!(),
-        };
-
-        Ok(StatementNode {
-            span: start_span,
-            kind: Statement::FunctionDeclaration { name, params, body },
         })
     }
 
@@ -556,6 +608,33 @@ impl Parser {
         })
     }
 
+    // New parser method:
+    fn parse_struct_declaration(&mut self) -> Result<StatementNode, crate::AppError> {
+        let start_span = self.peek_span();
+        self.advance(); // consume "struct"
+
+        let name = self.advance_or_err("Expected struct name")?.value;
+        self.expect_token("{", "Expected '{' to open struct definition")?;
+
+        let mut fields = Vec::new();
+        while let Some(tok) = self.peek() {
+            if tok == "}" {
+                break;
+            }
+            let field_name = self.advance_or_err("Expected field name")?.value;
+            self.expect_token(":", "Expected ':' after field name")?;
+            let field_type = self.parse_type_annotation()?;
+            fields.push((field_name, field_type));
+            self.match_token(","); // optional trailing comma
+        }
+
+        self.expect_token("}", "Expected '}' to close struct definition")?;
+        Ok(StatementNode {
+            span: start_span,
+            kind: Statement::StructDeclaration { name, fields },
+        })
+    }
+
     // Parses: { stmt1 stmt2 }
     fn parse_block_statement(&mut self) -> Result<StatementNode, crate::AppError> {
         let start_span = self.peek_span();
@@ -574,6 +653,135 @@ impl Parser {
         Ok(StatementNode {
             span: start_span,
             kind: Statement::Block(statements),
+        })
+    }
+
+    // Parses: impl Player { fn new(...) -> Player { ... } fn move_by(mut self, dx: float) { ... } }
+    fn parse_impl_block(&mut self) -> Result<StatementNode, crate::AppError> {
+        let start_span = self.peek_span();
+        self.advance(); // consume "impl"
+
+        let target_type = self
+            .advance_or_err("Expected type name after 'impl'")?
+            .value;
+        self.expect_token("{", "Expected '{' to open impl block")?;
+
+        let mut methods = Vec::new();
+        while let Some(tok) = self.peek() {
+            if tok == "}" {
+                break;
+            }
+            if tok != "fn" {
+                return Err(self.error(
+                    "Only 'fn' declarations are allowed inside 'impl' blocks.",
+                    self.peek_span(),
+                ));
+            }
+            methods.push(self.parse_function_declaration()?);
+        }
+
+        self.expect_token("}", "Expected '}' to close impl block")?;
+        Ok(StatementNode {
+            span: start_span,
+            kind: Statement::ImplBlock {
+                target_type,
+                methods,
+            },
+        })
+    }
+
+    // Parses: enum Action { Idle, Move(float, float) }
+    fn parse_enum_declaration(&mut self) -> Result<StatementNode, crate::AppError> {
+        let start_span = self.peek_span();
+        self.advance(); // consume "enum"
+
+        let name = self.advance_or_err("Expected enum name")?.value;
+        self.expect_token("{", "Expected '{' to open enum definition")?;
+
+        let mut variants = Vec::new();
+        while let Some(tok) = self.peek() {
+            if tok == "}" {
+                break;
+            }
+            let variant_name = self.advance_or_err("Expected variant name")?.value;
+            let mut payload_types = Vec::new();
+
+            if self.match_token("(") {
+                if self.peek() != Some(")") {
+                    loop {
+                        payload_types.push(self.parse_type_annotation()?);
+                        if !self.match_token(",") {
+                            break;
+                        }
+                    }
+                }
+                self.expect_token(")", "Expected ')' after enum variant payload types")?;
+            }
+
+            variants.push((variant_name, payload_types));
+            self.match_token(","); // optional comma
+        }
+
+        self.expect_token("}", "Expected '}' to close enum definition")?;
+        Ok(StatementNode {
+            span: start_span,
+            kind: Statement::EnumDeclaration { name, variants },
+        })
+    }
+
+    // Parses: import player.tc  |  import utils/math.tc  |  import std:math
+    fn parse_import_statement(&mut self) -> Result<StatementNode, crate::AppError> {
+        let start_span = self.peek_span();
+        self.advance(); // consume "import"
+
+        let mut path = String::new();
+
+        while let Some(tok) = self.tokens.get(self.index) {
+            if tok.span.line != start_span.line {
+                break;
+            }
+
+            let is_path_part = tok.value == "/"
+                || tok.value == ":"
+                || tok.value == "."
+                || tok.value == "-"
+                || tok
+                    .value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
+
+            if !is_path_part {
+                break;
+            }
+
+            path.push_str(&tok.value);
+            self.advance();
+        }
+
+        if path.is_empty() {
+            return Err(self.error(
+                "Expected module or file path after 'import' (e.g., import player.tc or import std:math).",
+                start_span,
+            ));
+        }
+
+        if path.starts_with("std:") {
+            if path.ends_with(".tc") {
+                return Err(self.error(
+                    "Standard library imports should not include '.tc' (e.g., use `import std:math`).",
+                    start_span,
+                ));
+            }
+        } else if !path.ends_with(".tc") {
+            return Err(self.error(
+                "Local file imports must end with '.tc' (e.g., `import utils/math.tc`).",
+                start_span,
+            ));
+        }
+
+        Ok(StatementNode {
+            span: start_span,
+            kind: Statement::Import(path),
         })
     }
 
@@ -597,6 +805,16 @@ impl Parser {
                         kind: Statement::IndexAssignment {
                             target: *object,
                             index: *index,
+                            value,
+                        },
+                    });
+                }
+                Expression::Get { object, name } => {
+                    return Ok(StatementNode {
+                        span: start_span,
+                        kind: Statement::FieldAssignment {
+                            target: *object,
+                            field: name,
                             value,
                         },
                     });
@@ -640,6 +858,17 @@ impl Parser {
                         kind: Statement::CompoundIndexAssignment {
                             target: *object,
                             index: *index,
+                            operator,
+                            value,
+                        },
+                    });
+                }
+                Expression::Get { object, name } => {
+                    return Ok(StatementNode {
+                        span: start_span,
+                        kind: Statement::CompoundFieldAssignment {
+                            target: *object,
+                            field: name,
                             operator,
                             value,
                         },
@@ -1021,12 +1250,48 @@ impl Parser {
             });
         }
 
+        if self.match_token("::") {
+            let member = self
+                .advance_or_err("Expected variant or method name after '::'")?
+                .value;
+            return Ok(ExpressionNode {
+                span: start_span,
+                kind: Expression::Path {
+                    target: token,
+                    member,
+                },
+            });
+        }
+
+        if token.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && self.peek() == Some("{")
+        {
+            self.advance(); // consume "{"
+            let mut fields = Vec::new();
+            while let Some(tok) = self.peek() {
+                if tok == "}" {
+                    break;
+                }
+                let field_name = self.advance_or_err("Expected field name")?.value;
+                self.expect_token(":", "Expected ':' after struct field name")?;
+                let val_expr = self.parse()?;
+                fields.push((field_name, val_expr));
+                if !self.match_token(",") {
+                    break;
+                }
+            }
+            self.expect_token("}", "Expected '}' to close struct literal")?;
+            return Ok(ExpressionNode {
+                span: start_span,
+                kind: Expression::StructInit {
+                    name: token,
+                    fields,
+                },
+            });
+        }
+
         Ok(ExpressionNode {
             span: start_span,
-            kind: Expression::Variable {
-                name: token,
-                is_mutable,
-            },
+            kind: Expression::Variable { name: token },
         })
     }
 }

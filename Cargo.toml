@@ -1,10 +1,10 @@
 [package]
 name = "tcodec"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["Bazinga637"]
 edition = "2021"
 description = "A custom programming language toolchain featuring implicit borrowing and explicit mutability."
-license = "MIT OR Apache-2.0"    # Crates.io strictly requires a valid open-source license
+license = "MIT OR Apache-2.0"                                                                                 # Crates.io strictly requires a valid open-source license
 repository = "https://github.com/bazinga637/TCode-rust"
 readme = "README.md"
 keywords = ["compiler", "interpreter", "language", "bytecode", "vm"]
@@ -13,3 +13,8 @@ categories = ["compilers", "parsing"]
 [[bin]]
 name = "tcodec"
 path = "src/main.rs"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3

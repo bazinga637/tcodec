@@ -39,10 +39,9 @@ macro_rules! error {
         $(
             let err = format!("{}{}", err, $extra);
         )*
-        RuntimeValue::Error(err)
-        }};
+        RuntimeValue::Error(Box::new(err))
+    }};
 }
-
 ///  compiler will call this to check if a method requires 'mut' permissions
 pub fn is_mutating_method(name: &str) -> bool {
     match name {

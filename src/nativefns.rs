@@ -34,6 +34,13 @@ pub fn get_native_registry() -> HashMap<String, NativeFn> {
         "int" => native_int,
         "float" => native_float,
         "string" => native_string,
+        "clock" => native_clock,
+        "time_ms" => native_time_ms,
+        "sleep" => native_sleep,
+        "filewrite" => native_filewrite,
+        "fileappend" => native_fileappend,
+        "fileread" => native_fileread,
+        "fileexists" => native_fileexists,
     }
 
     registry
@@ -46,8 +53,8 @@ macro_rules! error {
         $(
             let err = format!("{}{}", err, $extra);
         )*
-        RuntimeValue::Error(err)
-        }};
+        RuntimeValue::Error(Box::new(err))
+    }};
 }
 
 // defines how to handle print() as a native function
@@ -76,6 +83,19 @@ fn stringify_value(val: &RuntimeValue) -> String {
             }
             result.push(']');
             result
+        }
+        RuntimeValue::Struct(fields_ptr) => {
+            let fields = fields_ptr.borrow();
+            let parts: Vec<String> = fields.iter().map(stringify_value).collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
+        RuntimeValue::Enum { tag, payload } => {
+            if payload.is_empty() {
+                format!("Enum#{}", tag)
+            } else {
+                let parts: Vec<String> = payload.iter().map(stringify_value).collect();
+                format!("Enum#{}({})", tag, parts.join(", "))
+            }
         }
         RuntimeValue::Error(s) => s.to_string(),
     }
@@ -189,6 +209,8 @@ fn native_type(args: &[RuntimeValue]) -> RuntimeValue {
         Some(RuntimeValue::String(_)) => RuntimeValue::String(Rc::new("string".to_string())),
         Some(RuntimeValue::Boolean(_)) => RuntimeValue::String(Rc::new("boolean".to_string())),
         Some(RuntimeValue::Array(_)) => RuntimeValue::String(Rc::new("array".to_string())),
+        Some(RuntimeValue::Struct(_)) => RuntimeValue::String(Rc::new("struct".to_string())),
+        Some(RuntimeValue::Enum { .. }) => RuntimeValue::String(Rc::new("enum".to_string())),
         Some(RuntimeValue::Nil) => RuntimeValue::String(Rc::new("nil".to_string())),
         Some(RuntimeValue::Error(_)) => RuntimeValue::String(Rc::new("error".to_string())),
         None => error!("Runtime Error: Function 'type()' expects 1 argument, found 0."),
@@ -376,5 +398,111 @@ fn native_string(args: &[RuntimeValue]) -> RuntimeValue {
     match args.first() {
         Some(val) => RuntimeValue::String(Rc::new(stringify_value(val))),
         None => error!("Function 'string()' expects 1 argument, found 0."),
+    }
+}
+
+use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static START_TIME: OnceLock<Instant> = OnceLock::new();
+
+fn native_clock(args: &[RuntimeValue]) -> RuntimeValue {
+    if !args.is_empty() {
+        return error!("clock() takes 0 arguments.".to_string());
+    }
+    let start = START_TIME.get_or_init(Instant::now);
+    RuntimeValue::Float(start.elapsed().as_secs_f64())
+}
+
+fn native_time_ms(args: &[RuntimeValue]) -> RuntimeValue {
+    if !args.is_empty() {
+        return error!("time_ms() takes 0 arguments.".to_string());
+    }
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => RuntimeValue::Int(d.as_millis() as i32), // or Float(d.as_millis() as f64) to avoid i32 overflow!
+        Err(e) => error!(e.to_string()),
+    }
+}
+
+fn native_sleep(args: &[RuntimeValue]) -> RuntimeValue {
+    if args.len() != 1 {
+        return error!("sleep(ms) expects 1 integer argument.".to_string());
+    }
+    match &args[0] {
+        RuntimeValue::Int(ms) if *ms >= 0 => {
+            thread::sleep(Duration::from_millis(*ms as u64));
+            RuntimeValue::Nil
+        }
+        RuntimeValue::Int(_) => {
+            error!("sleep(ms) cannot take a negative duration.".to_string())
+        }
+        _ => error!("sleep(ms) expects an <int>.".to_string()),
+    }
+}
+
+use std::fs::{self, OpenOptions};
+use std::path::Path;
+
+fn native_filewrite(args: &[RuntimeValue]) -> RuntimeValue {
+    if args.len() != 2 {
+        return error!("Function 'filewrite()' expects 2 <string> arguments (filename, content).");
+    }
+    match (&args[0], &args[1]) {
+        (RuntimeValue::String(filename), RuntimeValue::String(content)) => {
+            match fs::write(filename.as_str(), content.as_str()) {
+                Ok(_) => RuntimeValue::Nil,
+                Err(e) => error!("Failed to write file '", filename, "': ", e),
+            }
+        }
+        _ => error!("Both arguments to 'filewrite()' must be <string> types."),
+    }
+}
+
+fn native_fileappend(args: &[RuntimeValue]) -> RuntimeValue {
+    if args.len() != 2 {
+        return error!("Function 'fileappend()' expects 2 <string> arguments (filename, content).");
+    }
+    match (&args[0], &args[1]) {
+        (RuntimeValue::String(filename), RuntimeValue::String(content)) => {
+            let mut file = match OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(filename.as_str())
+            {
+                Ok(f) => f,
+                Err(e) => return error!("Failed to open file '", filename, "' for appending: ", e),
+            };
+            match file.write_all(content.as_bytes()) {
+                Ok(_) => RuntimeValue::Nil,
+                Err(e) => error!("Failed to append to file '", filename, "': ", e),
+            }
+        }
+        _ => error!("Both arguments to 'fileappend()' must be <string> types."),
+    }
+}
+
+fn native_fileread(args: &[RuntimeValue]) -> RuntimeValue {
+    if args.len() != 1 {
+        return error!("Function 'fileread()' expects 1 <string> argument (filename).");
+    }
+    match &args[0] {
+        RuntimeValue::String(filename) => match fs::read_to_string(filename.as_str()) {
+            Ok(contents) => RuntimeValue::String(Rc::new(contents)),
+            Err(e) => error!("Failed to read file '", filename, "': ", e),
+        },
+        _ => error!("Argument to 'fileread()' must be a <string> type."),
+    }
+}
+
+fn native_fileexists(args: &[RuntimeValue]) -> RuntimeValue {
+    if args.len() != 1 {
+        return error!("Function 'fileexists()' expects 1 <string> argument (filename).");
+    }
+    match &args[0] {
+        RuntimeValue::String(filename) => {
+            RuntimeValue::Boolean(Path::new(filename.as_str()).exists())
+        }
+        _ => error!("Argument to 'fileexists()' must be a <string> type."),
     }
 }

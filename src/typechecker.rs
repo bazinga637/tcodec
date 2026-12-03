@@ -15,6 +15,8 @@ pub enum Type {
     Boolean,
     Array(Box<Type>),
     Nil,
+    Struct(String),
+    Enum(String),
     Undeclared, // Used for untyped fields that allow type inference
 }
 
@@ -27,12 +29,24 @@ impl fmt::Display for Type {
             Type::Boolean => write!(f, "<bool>"),
             Type::Nil => write!(f, "<nil>"),
             Type::Array(inner) => write!(f, "<array[{}]>", inner),
+            Type::Struct(name) => write!(f, "<struct {}>", name),
+            Type::Enum(name) => write!(f, "<enum {}>", name),
             Type::Undeclared => write!(f, "<unknown type>"),
         }
     }
 }
 
 impl Type {
+    pub fn is_valid_type_name(s: &str) -> bool {
+        let cleaned = s.trim().to_lowercase();
+        match cleaned.as_str() {
+            "int" | "integer" | "float" | "double" | "decimal" | "string" | "str" | "boolean"
+            | "bool" | "nil" | "null" | "none" | "void" | "" | "undeclared" => true,
+            s if s.ends_with("[]") => Type::is_valid_type_name(&s[..s.len() - 2]),
+            _ => false,
+        }
+    }
+
     pub fn from_str(s: &str) -> Self {
         let cleaned = s.trim().to_lowercase();
 
@@ -43,8 +57,8 @@ impl Type {
             "boolean" | "bool" => Type::Boolean,
             "nil" | "null" | "none" => Type::Nil,
             "" | "undeclared" | "unknown" => Type::Undeclared,
-            s if s.starts_with('[') && s.ends_with(']') => {
-                let inner = &s[1..s.len() - 1];
+            s if s.ends_with("[]") => {
+                let inner = &s[..s.len() - 2];
                 Type::Array(Box::new(Type::from_str(inner)))
             }
             _ => Type::Undeclared,
@@ -60,6 +74,10 @@ pub struct TypeChecker {
     pub scopes: Vec<TypeScope>,
     pub loop_types: Vec<Option<Type>>,
     pub function_registry: HashMap<String, (Vec<Type>, Type)>, // Maps name -> (ParamTypes, ReturnType)
+    pub current_return_type: Option<Type>,
+    pub struct_defs: HashMap<String, HashMap<String, (usize, Type)>>,
+    pub enum_defs: HashMap<String, HashMap<String, (usize, Vec<Type>)>>,
+    pub method_mutability: HashMap<String, bool>,
 }
 
 impl TypeChecker {
@@ -70,11 +88,35 @@ impl TypeChecker {
             }],
             loop_types: Vec::new(),
             function_registry: HashMap::new(),
+            current_return_type: None,
+            struct_defs: HashMap::new(),
+            enum_defs: HashMap::new(),
+            method_mutability: HashMap::new(),
         };
 
         // Seed native standard library functions into the core environment
         checker.register_native_functions();
         checker
+    }
+
+    fn resolve_type(&self, s: &str) -> Option<Type> {
+        let trimmed = s.trim();
+        if trimmed.ends_with("[]") {
+            return self
+                .resolve_type(&trimmed[..trimmed.len() - 2])
+                .map(|inner| Type::Array(Box::new(inner)));
+        }
+        if self.struct_defs.contains_key(trimmed) {
+            return Some(Type::Struct(trimmed.to_string()));
+        }
+        if self.enum_defs.contains_key(trimmed) {
+            return Some(Type::Enum(trimmed.to_string()));
+        }
+        if Type::is_valid_type_name(trimmed) {
+            Some(Type::from_str(trimmed))
+        } else {
+            None
+        }
     }
 
     fn register_native_functions(&mut self) {
@@ -124,12 +166,31 @@ impl TypeChecker {
         );
         self.function_registry
             .insert("randflt".to_string(), (vec![], Type::Float));
+        self.function_registry
+            .insert("clock".to_string(), (vec![], Type::Float));
+        self.function_registry
+            .insert("time_ms".to_string(), (vec![], Type::Float));
+        self.function_registry
+            .insert("sleep".to_string(), (vec![Type::Int], Type::Nil));
+        self.function_registry.insert(
+            "filewrite".to_string(),
+            (vec![Type::String, Type::String], Type::Nil),
+        );
+        self.function_registry.insert(
+            "fileappend".to_string(),
+            (vec![Type::String, Type::String], Type::Nil),
+        );
+        self.function_registry
+            .insert("fileread".to_string(), (vec![Type::String], Type::String));
+        self.function_registry.insert(
+            "fileexists".to_string(),
+            (vec![Type::String], Type::Boolean),
+        );
     }
 
     fn error(&self, message: &str, span: crate::lexer::Span) -> AppError {
         AppError::TypeError {
-            line: span.line,
-            column: span.column,
+            span,
             message: message.to_string(),
         }
     }
@@ -161,36 +222,160 @@ impl TypeChecker {
         }
     }
 
-    /// Primary entry point to type-check an entire Program AST pass
+    // Primary entry point to type-check an entire Program AST pass
     pub fn check(program: &Program) -> Result<(), AppError> {
         let mut checker = TypeChecker::new();
 
-        // First Pass: Pre-register all top-level functions so forward-calls work perfectly
+        // Pass 1A: Pre-register struct and enum names
         for stmt in &program.body {
-            if let Statement::FunctionDeclaration {
-                name,
-                params,
-                body: _,
-            } = &stmt.kind
-            {
-                let mut param_types = Vec::new();
-                for param in params {
-                    if let Expression::Variable {
-                        name: _,
-                        is_mutable: _,
-                    } = &param.kind
-                    {
-                        // Function parameters are evaluated as undeclared unless deeply typed later
-                        param_types.push(Type::Undeclared);
-                    }
+            match &stmt.kind {
+                Statement::StructDeclaration { name, .. } => {
+                    checker.struct_defs.insert(name.clone(), HashMap::new());
                 }
-                checker
-                    .function_registry
-                    .insert(name.clone(), (param_types, Type::Undeclared));
+                Statement::EnumDeclaration { name, .. } => {
+                    checker.enum_defs.insert(name.clone(), HashMap::new());
+                }
+                _ => {}
             }
         }
 
-        // Second Pass: Check statements sequentially
+        // Pass 1B: Populate struct fields, enum variants, functions, and impl methods
+        for stmt in &program.body {
+            match &stmt.kind {
+                Statement::StructDeclaration { name, fields } => {
+                    let mut field_map = HashMap::new();
+                    for (idx, (fname, ftype_str)) in fields.iter().enumerate() {
+                        let ftype = checker.resolve_type(ftype_str).ok_or_else(|| {
+                            checker.error(
+                                &format!(
+                                    "Unknown type '{}' on field '{}.{}'.",
+                                    ftype_str, name, fname
+                                ),
+                                stmt.span,
+                            )
+                        })?;
+                        field_map.insert(fname.clone(), (idx, ftype));
+                    }
+                    checker.struct_defs.insert(name.clone(), field_map);
+                }
+                Statement::EnumDeclaration { name, variants } => {
+                    let mut var_map = HashMap::new();
+                    for (tag, (vname, ptypes_str)) in variants.iter().enumerate() {
+                        let mut ptypes = Vec::new();
+                        for pt_str in ptypes_str {
+                            let pt = checker.resolve_type(pt_str).ok_or_else(|| {
+                                checker.error(
+                                    &format!(
+                                        "Unknown type '{}' in enum variant '{}::{}'.",
+                                        pt_str, name, vname
+                                    ),
+                                    stmt.span,
+                                )
+                            })?;
+                            ptypes.push(pt);
+                        }
+                        var_map.insert(vname.clone(), (tag, ptypes));
+                    }
+                    checker.enum_defs.insert(name.clone(), var_map);
+                }
+                Statement::FunctionDeclaration {
+                    name,
+                    return_type,
+                    params,
+                    ..
+                } => {
+                    let ret_type = if return_type == "void" {
+                        Type::Nil
+                    } else {
+                        checker.resolve_type(return_type).ok_or_else(|| {
+                            checker.error(
+                                &format!("Unknown return type '{}' on '{}'.", return_type, name),
+                                stmt.span,
+                            )
+                        })?
+                    };
+                    let mut param_types = Vec::new();
+                    for param in params {
+                        let pt = checker.resolve_type(&param.param_type).ok_or_else(|| {
+                            checker.error(
+                                &format!(
+                                    "Unknown type '{}' for parameter '{}'.",
+                                    param.param_type, param.name
+                                ),
+                                param.span,
+                            )
+                        })?;
+                        param_types.push(pt);
+                    }
+                    checker
+                        .function_registry
+                        .insert(name.clone(), (param_types, ret_type));
+                }
+
+                Statement::ImplBlock {
+                    target_type,
+                    methods,
+                } => {
+                    if !checker.struct_defs.contains_key(target_type) {
+                        return Err(checker.error(
+                            &format!("Cannot impl unknown struct '{}'.", target_type),
+                            stmt.span,
+                        ));
+                    }
+                    for m in methods {
+                        if let Statement::FunctionDeclaration {
+                            name,
+                            return_type,
+                            params,
+                            ..
+                        } = &m.kind
+                        {
+                            let mangled = format!("{}::{}", target_type, name);
+                            let ret_type = if return_type == "void" {
+                                Type::Nil
+                            } else {
+                                checker.resolve_type(return_type).ok_or_else(|| {
+                                    checker.error(
+                                        &format!(
+                                            "Unknown return type '{}' on '{}'.",
+                                            return_type, mangled
+                                        ),
+                                        m.span,
+                                    )
+                                })?
+                            };
+                            let mut param_types = Vec::new();
+                            for (i, param) in params.iter().enumerate() {
+                                if i == 0 && param.name == "self" {
+                                    checker
+                                        .method_mutability
+                                        .insert(mangled.clone(), param.is_mutable);
+                                    param_types.push(Type::Struct(target_type.clone()));
+                                } else {
+                                    let pt = checker.resolve_type(&param.param_type).ok_or_else(
+                                        || {
+                                            checker.error(
+                                                &format!(
+                                                    "Unknown type '{}' for parameter '{}'.",
+                                                    param.param_type, param.name
+                                                ),
+                                                param.span,
+                                            )
+                                        },
+                                    )?;
+                                    param_types.push(pt);
+                                }
+                            }
+                            checker
+                                .function_registry
+                                .insert(mangled, (param_types, ret_type));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Pass 2: Type-check all statements sequentially
         for stmt in &program.body {
             checker.check_statement(stmt)?;
         }
@@ -205,12 +390,42 @@ impl TypeChecker {
                 initializer,
                 is_mutable: _,
             } => {
-                let declared_type = Type::from_str(var_type);
+                if var_type.trim().eq_ignore_ascii_case("void") {
+                    return Err(self.error(
+                        &format!("Variable '{}' cannot be declared with type 'void'.", name),
+                        stmt.span,
+                    ));
+                }
+
+                let declared_type = self.resolve_type(var_type).ok_or_else(|| {
+                    self.error(
+                        &format!("Unknown type '{}' for variable '{}'.", var_type, name),
+                        stmt.span,
+                    )
+                })?;
                 let inferred_type = self.infer_expression_type(initializer)?;
+
+                let is_empty_array_init = matches!(
+                    (&declared_type, &inferred_type),
+                    (Type::Array(_), Type::Array(inner)) if **inner == Type::Undeclared
+                );
+
+                if declared_type == Type::Undeclared
+                    && matches!(&inferred_type, Type::Array(inner) if **inner == Type::Undeclared)
+                {
+                    return Err(self.error(
+                        &format!(
+                            "Cannot infer type for empty array '{}'. Add a type annotation like `let {}: int[] = []`.",
+                            name, name
+                        ),
+                        stmt.span,
+                    ));
+                }
 
                 // Enforce structural type compatibility
                 if declared_type != Type::Undeclared
                     && inferred_type != Type::Nil
+                    && !is_empty_array_init
                     && declared_type != inferred_type
                 {
                     return Err(self.error(
@@ -222,7 +437,6 @@ impl TypeChecker {
                     ));
                 }
 
-                // If no type was specified, let type inference save the day
                 let final_type = if declared_type == Type::Undeclared {
                     inferred_type
                 } else {
@@ -244,8 +458,14 @@ impl TypeChecker {
 
                 let assigned_type = self.infer_expression_type(value)?;
 
+                let is_empty_array_assign = matches!(
+                    (&expected_type, &assigned_type),
+                    (Type::Array(_), Type::Array(inner)) if **inner == Type::Undeclared
+                );
+
                 if expected_type != Type::Undeclared
                     && assigned_type != Type::Nil
+                    && !is_empty_array_assign
                     && expected_type != assigned_type
                 {
                     return Err(self.error(
@@ -372,23 +592,50 @@ impl TypeChecker {
 
             Statement::FunctionDeclaration {
                 name: _,
+                return_type,
                 params,
                 body,
             } => {
                 self.push_scope();
-                // Inject parameters into local function context
+                let prev_return_type = self.current_return_type.clone();
+                self.current_return_type = Some(if return_type == "void" {
+                    Type::Nil
+                } else {
+                    self.resolve_type(return_type).unwrap_or(Type::Undeclared)
+                });
+
                 for param in params {
-                    if let Expression::Variable {
-                        name,
-                        is_mutable: _,
-                    } = &param.kind
-                    {
-                        self.declare_variable(name.clone(), Type::Undeclared);
+                    if param.name == "self" {
+                        continue; // Already declared by ImplBlock
                     }
+                    if self
+                        .scopes
+                        .last()
+                        .unwrap()
+                        .variables
+                        .contains_key(&param.name)
+                    {
+                        return Err(self.error(
+                            &format!("Duplicate parameter name '{}'.", param.name),
+                            param.span,
+                        ));
+                    }
+                    let p_type = self.resolve_type(&param.param_type).ok_or_else(|| {
+                        self.error(
+                            &format!(
+                                "Unknown type '{}' for parameter '{}'.",
+                                param.param_type, param.name
+                            ),
+                            param.span,
+                        )
+                    })?;
+                    self.declare_variable(param.name.clone(), p_type);
                 }
+
                 for sub_stmt in body {
                     self.check_statement(sub_stmt)?;
                 }
+                self.current_return_type = prev_return_type;
                 self.pop_scope();
             }
 
@@ -399,12 +646,117 @@ impl TypeChecker {
             } => {
                 let target_type = self.infer_expression_type(target)?;
                 for case in cases {
+                    if let Type::Enum(ref ename) = target_type {
+                        let variants = self.enum_defs.get(ename).cloned().ok_or_else(|| {
+                            self.error(&format!("Unknown enum '{}'.", ename), target.span)
+                        })?;
+
+                        match &case.pattern.kind {
+                            Expression::Path {
+                                target: p_enum,
+                                member,
+                            } => {
+                                if p_enum != ename {
+                                    return Err(self.error(
+                                        &format!(
+                                            "Expected variant of enum '{}', found '{}'.",
+                                            ename, p_enum
+                                        ),
+                                        case.pattern.span,
+                                    ));
+                                }
+                                let (_, ptypes) = variants.get(member).ok_or_else(|| {
+                                    self.error(
+                                        &format!("Enum '{}' has no variant '{}'.", ename, member),
+                                        case.pattern.span,
+                                    )
+                                })?;
+                                if !ptypes.is_empty() {
+                                    return Err(self.error(
+                                        &format!(
+                                            "Variant '{}::{}' expects {} payload binding(s).",
+                                            ename,
+                                            member,
+                                            ptypes.len()
+                                        ),
+                                        case.pattern.span,
+                                    ));
+                                }
+                                self.check_statement(&case.body)?;
+                            }
+                            Expression::Call { callee, arguments } => {
+                                if let Expression::Path {
+                                    target: p_enum,
+                                    member,
+                                } = &callee.kind
+                                {
+                                    if p_enum != ename {
+                                        return Err(self.error(
+                                            &format!(
+                                                "Expected variant of enum '{}', found '{}'.",
+                                                ename, p_enum
+                                            ),
+                                            case.pattern.span,
+                                        ));
+                                    }
+                                    let (_, ptypes) = variants.get(member).ok_or_else(|| {
+                                        self.error(
+                                            &format!(
+                                                "Enum '{}' has no variant '{}'.",
+                                                ename, member
+                                            ),
+                                            case.pattern.span,
+                                        )
+                                    })?;
+                                    if arguments.len() != ptypes.len() {
+                                        return Err(self.error(
+                                            &format!(
+                                                "Variant '{}::{}' has {} payload field(s), but {} binding(s) were given.",
+                                                ename, member, ptypes.len(), arguments.len()
+                                            ),
+                                            case.pattern.span,
+                                        ));
+                                    }
+                                    self.push_scope();
+                                    for (arg, ptype) in arguments.iter().zip(ptypes.iter()) {
+                                        if let Expression::Variable { name } = &arg.kind {
+                                            self.declare_variable(name.clone(), ptype.clone());
+                                        } else {
+                                            return Err(self.error(
+                                                "Enum match pattern arguments must be variable names.",
+                                                arg.span,
+                                            ));
+                                        }
+                                    }
+                                    self.check_statement(&case.body)?;
+                                    self.pop_scope();
+                                } else {
+                                    return Err(self
+                                        .error("Invalid enum match pattern.", case.pattern.span));
+                                }
+                            }
+                            _ => {
+                                return Err(self.error(
+                                    &format!("Expected enum variant pattern for '{}'.", ename),
+                                    case.pattern.span,
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+
                     let pattern_type = self.infer_expression_type(&case.pattern)?;
                     if target_type != Type::Undeclared
                         && pattern_type != Type::Undeclared
                         && target_type != pattern_type
                     {
-                        return Err(self.error(&format!("Match pattern type {} mismatches structural target evaluation type {}", pattern_type, target_type), case.pattern.span));
+                        return Err(self.error(
+                            &format!(
+                                "Match pattern type {} mismatches structural target evaluation type {}",
+                                pattern_type, target_type
+                            ),
+                            case.pattern.span,
+                        ));
                     }
                     self.check_statement(&case.body)?;
                 }
@@ -458,9 +810,114 @@ impl TypeChecker {
                 }
             }
 
+            Statement::StructDeclaration { .. }
+            | Statement::EnumDeclaration { .. }
+            | Statement::Import(_) => {}
+
+            Statement::ImplBlock {
+                target_type,
+                methods,
+            } => {
+                for method in methods {
+                    self.push_scope();
+                    self.declare_variable("self".to_string(), Type::Struct(target_type.clone()));
+                    self.check_statement(method)?;
+                    self.pop_scope();
+                }
+            }
+
+            Statement::FieldAssignment {
+                target,
+                field,
+                value,
+            } => {
+                let target_type = self.infer_expression_type(target)?;
+                let value_type = self.infer_expression_type(value)?;
+
+                if let Type::Struct(sname) = target_type {
+                    let fields = self.struct_defs.get(&sname).cloned().ok_or_else(|| {
+                        self.error(&format!("Unknown struct '{}'.", sname), target.span)
+                    })?;
+                    let (_, expected_type) = fields.get(field).ok_or_else(|| {
+                        self.error(
+                            &format!("Struct '{}' has no field '{}'.", sname, field),
+                            stmt.span,
+                        )
+                    })?;
+                    if *expected_type != Type::Undeclared
+                        && value_type != Type::Nil
+                        && *expected_type != value_type
+                    {
+                        return Err(self.error(
+                            &format!(
+                                "Cannot assign {} to field '{}.{}' of type {}.",
+                                value_type, sname, field, expected_type
+                            ),
+                            stmt.span,
+                        ));
+                    }
+                } else if target_type != Type::Undeclared {
+                    return Err(self.error(
+                        &format!(
+                            "Cannot access field '{}' on non-struct type {}.",
+                            field, target_type
+                        ),
+                        target.span,
+                    ));
+                }
+            }
+
+            Statement::CompoundFieldAssignment {
+                target,
+                field,
+                operator: _,
+                value,
+            } => {
+                let target_type = self.infer_expression_type(target)?;
+                let value_type = self.infer_expression_type(value)?;
+
+                if let Type::Struct(sname) = target_type {
+                    let fields = self.struct_defs.get(&sname).cloned().ok_or_else(|| {
+                        self.error(&format!("Unknown struct '{}'.", sname), target.span)
+                    })?;
+                    let (_, expected_type) = fields.get(field).ok_or_else(|| {
+                        self.error(
+                            &format!("Struct '{}' has no field '{}'.", sname, field),
+                            stmt.span,
+                        )
+                    })?;
+                    if *expected_type != Type::Undeclared
+                        && value_type != Type::Undeclared
+                        && *expected_type != value_type
+                    {
+                        return Err(self.error(
+                            &format!(
+                                "Cannot apply compound assignment of {} to field '{}.{}' of type {}.",
+                                value_type, sname, field, expected_type
+                            ),
+                            stmt.span,
+                        ));
+                    }
+                }
+            }
+
             Statement::Return(maybe_expr) => {
-                if let Some(expr) = maybe_expr {
-                    self.infer_expression_type(expr)?;
+                let actual_type = if let Some(expr) = maybe_expr {
+                    self.infer_expression_type(expr)?
+                } else {
+                    Type::Nil
+                };
+
+                if let Some(expected_ret) = &self.current_return_type {
+                    if *expected_ret != Type::Undeclared && *expected_ret != actual_type {
+                        return Err(self.error(
+                            &format!(
+                                "Return type mismatch: expected {}, found {}.",
+                                expected_ret, actual_type
+                            ),
+                            stmt.span,
+                        ));
+                    }
                 }
             }
 
@@ -636,21 +1093,74 @@ impl TypeChecker {
             }
 
             Expression::Array(elements) => {
-                if let Some(first) = elements.first() {
-                    let inferred_element_type = self.infer_expression_type(first)?;
-                    Ok(Type::Array(Box::new(inferred_element_type)))
-                } else {
-                    Ok(Type::Array(Box::new(Type::Undeclared))) // Empty array template allows fluid filling
+                let mut expected_element_type = Type::Undeclared;
+
+                for elem in elements {
+                    let elem_type = self.infer_expression_type(elem)?;
+
+                    if elem_type == Type::Undeclared {
+                        continue;
+                    }
+
+                    if expected_element_type == Type::Undeclared {
+                        expected_element_type = elem_type;
+                    } else if expected_element_type != elem_type {
+                        return Err(self.error(
+                            &format!(
+                                "Mismatched array element types: expected {}, found {}.",
+                                expected_element_type, elem_type
+                            ),
+                            elem.span,
+                        ));
+                    }
                 }
+
+                Ok(Type::Array(Box::new(expected_element_type)))
             }
 
-            Expression::Call {
-                callee,
-                arguments: _,
-            } => {
+            Expression::Call { callee, arguments } => {
                 // Method validation (e.g. x.get(0))
                 if let Expression::Get { object, name } = &callee.kind {
                     let obj_type = self.infer_expression_type(object)?;
+
+                    if let Type::Struct(sname) = obj_type {
+                        let mangled = format!("{}::{}", sname, name);
+                        let (param_types, return_type) = self
+                            .function_registry
+                            .get(&mangled)
+                            .cloned()
+                            .ok_or_else(|| {
+                                self.error(
+                                    &format!("Struct '{}' has no method '{}'.", sname, name),
+                                    expr.span,
+                                )
+                            })?;
+                        let expected_args = &param_types[1..]; // skip `self`
+                        if arguments.len() != expected_args.len() {
+                            return Err(self.error(
+                                &format!(
+                                    "Method '{}' expects {} argument(s), found {}.",
+                                    mangled,
+                                    expected_args.len(),
+                                    arguments.len()
+                                ),
+                                expr.span,
+                            ));
+                        }
+                        for (arg, exp) in arguments.iter().zip(expected_args.iter()) {
+                            let act = self.infer_expression_type(arg)?;
+                            if *exp != Type::Undeclared && act != Type::Undeclared && *exp != act {
+                                return Err(self.error(
+                                    &format!(
+                                        "Argument mismatch in '{}': expected {}, found {}.",
+                                        mangled, exp, act
+                                    ),
+                                    arg.span,
+                                ));
+                            }
+                        }
+                        return Ok(return_type);
+                    }
 
                     match name.as_str() {
                         "append" | "clear" | "remove" | "pop" => {
@@ -676,11 +1186,126 @@ impl TypeChecker {
                         _ => Ok(Type::Undeclared),
                     }
                 } else if let Expression::Variable { name, .. } = &callee.kind {
-                    // Global functions validation
-                    if let Some((_param_types, return_type)) = self.function_registry.get(name) {
-                        Ok(return_type.clone())
+                    if let Some((param_types, return_type)) =
+                        self.function_registry.get(name).cloned()
+                    {
+                        // Skip strict arg count check for variadic natives like print/type/int/float/string
+                        let is_variadic = matches!(
+                            name.as_str(),
+                            "print"
+                                | "type"
+                                | "int"
+                                | "float"
+                                | "string"
+                                | "len"
+                                | "randflt"
+                                | "assert"
+                        );
+
+                        if !is_variadic && arguments.len() != param_types.len() {
+                            return Err(self.error(
+                                &format!(
+                                    "Function '{}' expects {} argument(s), but {} were provided.",
+                                    name,
+                                    param_types.len(),
+                                    arguments.len()
+                                ),
+                                expr.span,
+                            ));
+                        }
+
+                        for (arg_expr, expected_type) in arguments.iter().zip(param_types.iter()) {
+                            let actual_type = self.infer_expression_type(arg_expr)?;
+                            if *expected_type != Type::Undeclared
+                                && actual_type != Type::Undeclared
+                                && *expected_type != actual_type
+                            {
+                                return Err(self.error(
+                                    &format!(
+                                        "Argument type mismatch in call to '{}': expected {}, found {}.",
+                                        name, expected_type, actual_type
+                                    ),
+                                    arg_expr.span,
+                                ));
+                            }
+                        }
+
+                        Ok(return_type)
                     } else {
-                        Ok(Type::Undeclared)
+                        Err(self.error(
+                            &format!("Call to undefined function '{}'.", name),
+                            expr.span,
+                        ))
+                    }
+                } else if let Expression::Path { target, member } = &callee.kind {
+                    if let Some(variants) = self.enum_defs.get(target).cloned() {
+                        let (_, ptypes) = variants.get(member).ok_or_else(|| {
+                            self.error(
+                                &format!("Enum '{}' has no variant '{}'.", target, member),
+                                expr.span,
+                            )
+                        })?;
+                        if arguments.len() != ptypes.len() {
+                            return Err(self.error(
+                                &format!(
+                                    "Variant '{}::{}' expects {} argument(s), found {}.",
+                                    target,
+                                    member,
+                                    ptypes.len(),
+                                    arguments.len()
+                                ),
+                                expr.span,
+                            ));
+                        }
+                        for (arg, exp) in arguments.iter().zip(ptypes.iter()) {
+                            let act = self.infer_expression_type(arg)?;
+                            if *exp != Type::Undeclared && act != Type::Undeclared && *exp != act {
+                                return Err(self.error(
+                                    &format!(
+                                        "Payload mismatch in '{}::{}': expected {}, found {}.",
+                                        target, member, exp, act
+                                    ),
+                                    arg.span,
+                                ));
+                            }
+                        }
+                        Ok(Type::Enum(target.clone()))
+                    } else {
+                        let mangled = format!("{}::{}", target, member);
+                        let (param_types, return_type) = self
+                            .function_registry
+                            .get(&mangled)
+                            .cloned()
+                            .ok_or_else(|| {
+                                self.error(
+                                    &format!("Undefined associated function '{}'.", mangled),
+                                    expr.span,
+                                )
+                            })?;
+                        if arguments.len() != param_types.len() {
+                            return Err(self.error(
+                                &format!(
+                                    "Function '{}' expects {} argument(s), found {}.",
+                                    mangled,
+                                    param_types.len(),
+                                    arguments.len()
+                                ),
+                                expr.span,
+                            ));
+                        }
+                        for (arg, exp) in arguments.iter().zip(param_types.iter()) {
+                            let act = self.infer_expression_type(arg)?;
+                            if *exp != Type::Undeclared && act != Type::Undeclared && *exp != act {
+                                return Err(self.error(
+                                    &format!(
+                                        "Argument mismatch in '{}': expected {}, found {}.",
+                                        mangled, exp, act
+                                    ),
+                                    arg.span,
+                                ));
+                            }
+                        }
+                        Ok(return_type)
                     }
                 } else {
                     Ok(Type::Undeclared)
@@ -753,7 +1378,90 @@ impl TypeChecker {
                 }
             }
 
-            Expression::Get { .. } => Ok(Type::Undeclared),
+            Expression::Get { object, name } => {
+                let obj_type = self.infer_expression_type(object)?;
+                if let Type::Struct(sname) = obj_type {
+                    let fields = self.struct_defs.get(&sname).ok_or_else(|| {
+                        self.error(&format!("Unknown struct '{}'.", sname), object.span)
+                    })?;
+                    let (_, ftype) = fields.get(name).ok_or_else(|| {
+                        self.error(
+                            &format!("Struct '{}' has no field '{}'.", sname, name),
+                            expr.span,
+                        )
+                    })?;
+                    Ok(ftype.clone())
+                } else {
+                    Ok(Type::Undeclared)
+                }
+            }
+
+            Expression::StructInit { name, fields } => {
+                let def =
+                    self.struct_defs.get(name).cloned().ok_or_else(|| {
+                        self.error(&format!("Unknown struct '{}'.", name), expr.span)
+                    })?;
+
+                if fields.len() != def.len() {
+                    return Err(self.error(
+                        &format!(
+                            "Struct '{}' expects {} field(s), but {} were provided.",
+                            name,
+                            def.len(),
+                            fields.len()
+                        ),
+                        expr.span,
+                    ));
+                }
+
+                for (fname, fexpr) in fields {
+                    let actual_type = self.infer_expression_type(fexpr)?;
+                    let (_, expected_type) = def.get(fname).ok_or_else(|| {
+                        self.error(
+                            &format!("Struct '{}' has no field '{}'.", name, fname),
+                            fexpr.span,
+                        )
+                    })?;
+                    if *expected_type != Type::Undeclared
+                        && actual_type != Type::Nil
+                        && *expected_type != actual_type
+                    {
+                        return Err(self.error(
+                            &format!(
+                                "Field '{}.{}' expects {}, found {}.",
+                                name, fname, expected_type, actual_type
+                            ),
+                            fexpr.span,
+                        ));
+                    }
+                }
+                Ok(Type::Struct(name.clone()))
+            }
+
+            Expression::Path { target, member } => {
+                if let Some(variants) = self.enum_defs.get(target) {
+                    let (_, ptypes) = variants.get(member).ok_or_else(|| {
+                        self.error(
+                            &format!("Enum '{}' has no variant '{}'.", target, member),
+                            expr.span,
+                        )
+                    })?;
+                    if !ptypes.is_empty() {
+                        return Err(self.error(
+                            &format!(
+                                "Variant '{}::{}' requires {} argument(s).",
+                                target,
+                                member,
+                                ptypes.len()
+                            ),
+                            expr.span,
+                        ));
+                    }
+                    Ok(Type::Enum(target.clone()))
+                } else {
+                    Ok(Type::Undeclared)
+                }
+            }
         }
     }
 }

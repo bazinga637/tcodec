@@ -28,7 +28,9 @@ Install directly via Cargo:
 ```bash
 cargo install tcodec
 ```
+
 or
+
 ```bash
 cargo install --git https://github.com/bazinga637/tcodec
 ```
@@ -49,6 +51,12 @@ Running a program is just like you'd expect for a language with a VM:
 tcodec filename.tc
 ```
 
+OR you can compile it to an executable:
+
+```bash
+tcodec filename.tc -o exefilename
+```
+
 ---
 
 ## Language Syntax Example
@@ -56,7 +64,7 @@ tcodec filename.tc
 Inspired by Rust and Lua, TCode uses familiar syntax from Rust while removing lifetime annotations and low-level memory boilerplate:
 
 ```rust
-fn bubble_sort(mut items) {
+fn bubble_sort(mut items: int[]) {
   let n = len(items)
 
   for pass in range(0, n) {
@@ -104,6 +112,7 @@ Compile Error [Line 4, Col 5]: Cannot mutably borrow 'items' because it is curre
 3. **Type Checker (`src/typechecker.rs`):** Performs a two pass static verification over top level function signatures and expression trees.
 4. **Bytecode Generator (`src/generator.rs`):** Lowers the AST into custom `OpCode` instructions, backpatches conditional jump offsets (`Jump`, `JumpIfFalse`), and validates variable loan lifetimes.
 5. **Virtual Machine (`src/interpreter.rs`):** Executes bytecode using an operand stack and a `CallFrame` stack for isolated function local slots.
+6. **Bundler (`src/bundler.rs`): Bundles the OpCodes into an executable as an alternative to running the interpreter.
 
 ### Sample Bytecode Instruction Set (`OpCode`)
 
@@ -140,16 +149,15 @@ tcodec/
 
 * [x] Add TCode to Cargo as a crate for easier installation
 * [x] Able to pass values through break and return values from while and for loops
-* [ ] Being able to compile program into standalone binary files
-* [ ] `struct` and `enum` definitions
-* [ ] Command flags (`--bytecode`, etc.)
+* [x] Being able to compile program into standalone binary files
+* [x] `struct` and `enum` definitions
+* [x] Command flags (`--bytecode`, etc.)
+* [ ] Create and expand stdlib
 
 I'll figure out what I want to do, these are all just ideas.
 
 ---
 
 ## License
-
-So I can post to Cargo
 
 Distributed under the MIT License. See `LICENSE` for more information.

@@ -11,11 +11,17 @@ pub struct Interpreter {
     pub ip: usize,
     stack: Vec<RuntimeValue>,
     frames: Vec<CallFrame>,
+    current_base: usize,
     natives: HashMap<String, NativeFn>,
     native_methods: HashMap<String, crate::nativemthds::NativeMethodFn>,
     pub user_functions: HashMap<String, usize>,
-    pub current_span: Span,
-    frame_pool: Vec<Vec<RuntimeValue>>,
+    line_table: Vec<(usize, Span)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CallFrame {
+    return_address: usize,
+    base: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,14 +31,13 @@ pub enum RuntimeValue {
     String(Rc<String>),
     Boolean(bool),
     Array(Rc<RefCell<Vec<RuntimeValue>>>),
+    Struct(Rc<RefCell<Vec<RuntimeValue>>>),
+    Enum {
+        tag: usize,
+        payload: Vec<RuntimeValue>,
+    },
     Nil,
-    Error(String),
-}
-
-#[derive(Debug, Clone)]
-struct CallFrame {
-    return_address: usize,
-    locals: Vec<RuntimeValue>,
+    Error(Box<String>),
 }
 
 // turns any list of printable arguments into a RuntimeValue::Error()
@@ -52,25 +57,44 @@ impl Interpreter {
         natives: HashMap<String, NativeFn>,
         native_methods: HashMap<String, crate::nativemthds::NativeMethodFn>,
         user_functions: HashMap<String, usize>,
+        line_table: Vec<(usize, Span)>,
     ) -> Self {
-        let global_frame = CallFrame {
-            return_address: 0,
-            locals: vec![RuntimeValue::Nil; 256],
-        };
+        // Pre-allocate 256 global local slots right at the bottom of `stack`
+        let mut stack = Vec::with_capacity(4096);
+        stack.resize(256, RuntimeValue::Nil);
 
-        let mut frames = Vec::with_capacity(64);
-        frames.push(global_frame);
+        let mut frames = Vec::with_capacity(256);
+        frames.push(CallFrame {
+            return_address: 0,
+            base: 0,
+        });
 
         Self {
             bytecode,
             ip: 0,
-            stack: Vec::with_capacity(256),
+            stack,
             frames,
+            current_base: 0,
             natives,
             native_methods,
             user_functions,
-            current_span: Span { line: 1, column: 1 },
-            frame_pool: Vec::with_capacity(64),
+            line_table,
+        }
+    }
+
+    pub fn lookup_span(&self) -> Span {
+        let failing_ip = self.ip.saturating_sub(1);
+        match self
+            .line_table
+            .binary_search_by_key(&failing_ip, |&(ip, _)| ip)
+        {
+            Ok(idx) => self.line_table[idx].1,
+            Err(0) => Span {
+                file_id: 0,
+                line: 1,
+                column: 1,
+            },
+            Err(idx) => self.line_table[idx - 1].1,
         }
     }
 
@@ -93,8 +117,6 @@ impl Interpreter {
             self.ip += 1;
 
             match &self.bytecode[ip] {
-                OpCode::LineUpdate(span) => self.current_span = *span,
-
                 OpCode::PushInt(n) => self.stack.push(RuntimeValue::Int(*n)),
                 OpCode::PushFloat(n) => self.stack.push(RuntimeValue::Float(*n)),
                 OpCode::PushString(s) => self.stack.push(RuntimeValue::String(Rc::clone(s))),
@@ -102,22 +124,17 @@ impl Interpreter {
                 OpCode::PushNil => self.stack.push(RuntimeValue::Nil),
 
                 OpCode::GetLocal(slot) => {
-                    let current_frame = self
-                        .frames
-                        .last()
-                        .ok_or("Interpreter Error: No active frame")?;
-                    let val = current_frame.locals[*slot].clone();
+                    let val = self.stack[self.current_base + *slot].clone();
                     self.stack.push(val);
                 }
 
                 OpCode::SetLocal(slot) => {
-                    let val = self
-                        .stack
-                        .pop()
-                        .ok_or("Interpreter Error: SetLocal stack underflow")?;
-                    let current_frame =
-                        self.frames.last_mut().ok_or("VM Error: No active frame")?;
-                    current_frame.locals[*slot] = val;
+                    let val = self.stack.pop().unwrap();
+                    let idx = self.current_base + *slot;
+                    if idx >= self.stack.len() {
+                        self.stack.resize(idx + 1, RuntimeValue::Nil);
+                    }
+                    self.stack[idx] = val;
                 }
 
                 OpCode::GetIndex => {
@@ -187,12 +204,8 @@ impl Interpreter {
                         );
                     }
                     let idx = idx_int as usize;
-                    let current_frame = self
-                        .frames
-                        .last()
-                        .ok_or("Interpreter Error: No active frame")?;
 
-                    match &current_frame.locals[*slot] {
+                    let val = match &self.stack[self.current_base + *slot] {
                         RuntimeValue::Array(list_ptr) => {
                             let list = list_ptr.borrow();
                             if idx >= list.len() {
@@ -203,12 +216,11 @@ impl Interpreter {
                                     list.len()
                                 );
                             }
-                            self.stack.push(list[idx].clone());
+                            list[idx].clone()
                         }
                         RuntimeValue::String(s) => {
                             if let Some(ch) = s.chars().nth(idx) {
-                                self.stack
-                                    .push(RuntimeValue::String(Rc::new(ch.to_string())));
+                                RuntimeValue::String(Rc::new(ch.to_string()))
                             } else {
                                 return error!(
                                     "Runtime Error: <string> index ",
@@ -219,7 +231,9 @@ impl Interpreter {
                             }
                         }
                         _ => return error!("Runtime Error: Cannot index into this type."),
-                    }
+                    };
+
+                    self.stack.push(val);
                 }
 
                 OpCode::SetIndex => {
@@ -289,9 +303,8 @@ impl Interpreter {
                         );
                     }
                     let idx = idx_int as usize;
-                    let current_frame = self.frames.last().ok_or("VM Error: No active frame")?;
 
-                    match &current_frame.locals[*slot] {
+                    match &self.stack[self.current_base + *slot] {
                         RuntimeValue::Array(list_ptr) => {
                             let mut list = list_ptr.borrow_mut();
                             if idx >= list.len() {
@@ -326,9 +339,9 @@ impl Interpreter {
                         );
                     }
                     let idx = idx_int as usize;
-                    let current_frame = self.frames.last().ok_or("VM Error: No active frame")?;
 
-                    let RuntimeValue::Array(list_ptr) = &current_frame.locals[*slot] else {
+                    let RuntimeValue::Array(list_ptr) = &self.stack[self.current_base + *slot]
+                    else {
                         return error!("Runtime Error: Compound index assignment is only supported on <array> types.");
                     };
                     let mut list = list_ptr.borrow_mut();
@@ -401,6 +414,15 @@ impl Interpreter {
                     self.stack
                         .pop()
                         .ok_or("Interpreter Error: Pop stack underflow")?;
+                }
+
+                OpCode::Dup => {
+                    let top = self
+                        .stack
+                        .last()
+                        .ok_or("Interpreter Error: Dup stack underflow")?
+                        .clone();
+                    self.stack.push(top);
                 }
 
                 OpCode::Not => {
@@ -559,9 +581,8 @@ impl Interpreter {
                         .stack
                         .pop()
                         .ok_or("Interpreter Error: CompoundAssign stack underflow")?;
-                    let current_frame =
-                        self.frames.last_mut().ok_or("VM Error: No active frame")?;
-                    let lhs = &mut current_frame.locals[*slot];
+
+                    let lhs = &mut self.stack[self.current_base + *slot];
 
                     match (op, lhs, rhs) {
                         (
@@ -905,53 +926,118 @@ impl Interpreter {
                             }
                         };
 
-                        let mut local_workspace = self
-                            .frame_pool
-                            .pop()
-                            .unwrap_or_else(|| vec![RuntimeValue::Nil; 256]);
-
-                        for i in (0..*arg_count).rev() {
-                            local_workspace[i] = self
-                                .stack
-                                .pop()
-                                .ok_or("Interpreter Error: Missing function argument")?;
-                        }
-
-                        let new_frame = CallFrame {
+                        let new_base = self.stack.len() - *arg_count;
+                        self.frames.push(CallFrame {
                             return_address: self.ip,
-                            locals: local_workspace,
-                        };
-
-                        self.frames.push(new_frame);
+                            base: self.current_base,
+                        });
+                        self.current_base = new_base;
                         self.ip = function_entry_address;
                     }
                 }
 
+                OpCode::SubLocalInt(slot, k) => match &self.stack[self.current_base + *slot] {
+                    RuntimeValue::Int(a) => self.stack.push(RuntimeValue::Int(a - k)),
+                    RuntimeValue::Float(a) => self.stack.push(RuntimeValue::Float(a - (*k as f64))),
+                    _ => return error!("Runtime Error: Invalid operand for subtraction (-)."),
+                },
+
+                OpCode::AddLocalInt(slot, k) => match &self.stack[self.current_base + *slot] {
+                    RuntimeValue::Int(a) => self.stack.push(RuntimeValue::Int(a + k)),
+                    RuntimeValue::Float(a) => self.stack.push(RuntimeValue::Float(a + (*k as f64))),
+                    _ => return error!("Runtime Error: Invalid operand for addition (+)."),
+                },
+
+                OpCode::JumpIfLocalGtInt(slot, k, target) => {
+                    let is_gt = match &self.stack[self.current_base + *slot] {
+                        RuntimeValue::Int(a) => *a > *k,
+                        RuntimeValue::Float(a) => *a > (*k as f64),
+                        _ => return error!("Runtime Error: Comparisons demand numeric arguments."),
+                    };
+                    if is_gt {
+                        self.ip = *target;
+                    }
+                }
+
+                OpCode::BuildStruct(count) => {
+                    let mut items = Vec::with_capacity(*count);
+                    for _ in 0..*count {
+                        items.push(self.stack.pop().unwrap());
+                    }
+                    items.reverse();
+                    self.stack
+                        .push(RuntimeValue::Struct(Rc::new(RefCell::new(items))));
+                }
+                OpCode::GetField(slot) => {
+                    let RuntimeValue::Struct(ptr) = self.stack.pop().unwrap() else {
+                        return error!("Runtime Error: Expected <struct> instance.");
+                    };
+                    let val = ptr.borrow()[*slot].clone();
+                    self.stack.push(val);
+                }
+                OpCode::SetField(slot) => {
+                    let val = self.stack.pop().unwrap();
+                    let RuntimeValue::Struct(ptr) = self.stack.pop().unwrap() else {
+                        return error!("Runtime Error: Expected <struct> instance.");
+                    };
+                    ptr.borrow_mut()[*slot] = val;
+                }
+                OpCode::BuildEnum { tag, arg_count } => {
+                    let mut payload = Vec::with_capacity(*arg_count);
+                    for _ in 0..*arg_count {
+                        payload.push(self.stack.pop().unwrap());
+                    }
+                    payload.reverse();
+                    self.stack.push(RuntimeValue::Enum { tag: *tag, payload });
+                }
+                OpCode::MatchEnum { tag, jump_if_not } => {
+                    let target = self.stack.pop().unwrap();
+                    if let RuntimeValue::Enum {
+                        tag: actual_tag,
+                        payload,
+                    } = target
+                    {
+                        if actual_tag == *tag {
+                            for item in payload {
+                                self.stack.push(item);
+                            }
+                        } else {
+                            self.ip = *jump_if_not;
+                        }
+                    } else {
+                        self.ip = *jump_if_not;
+                    }
+                }
+
+                OpCode::CallUserFunction { address, arg_count } => {
+                    let new_base = self.stack.len() - *arg_count;
+                    self.frames.push(CallFrame {
+                        return_address: self.ip,
+                        base: self.current_base,
+                    });
+                    self.current_base = new_base;
+                    self.ip = *address;
+                }
+
                 OpCode::Return => {
                     if self.frames.len() <= 1 {
-                        break; // End execution if we return out of the main script file scope
+                        break;
                     }
-                    // Grab the computed return value (or the placeholder Nil) off the top of the stack
-                    let return_value = self
-                        .stack
-                        .pop()
-                        .ok_or("Interpreter Error: Return statement stack underflow")?;
+                    let return_value = self.stack.pop().unwrap();
+                    let completed_frame = self.frames.pop().unwrap();
 
-                    // Pop the completed function frame off our call stack to restore the caller's layout
-                    let mut completed_frame = self
-                        .frames
-                        .pop()
-                        .ok_or("Interpreter Error: Frame stack underflow")?;
+                    // Wipe the callee's frame (arguments + locals) in one fast truncate!
+                    self.stack.truncate(self.current_base);
 
+                    self.current_base = completed_frame.base;
                     self.ip = completed_frame.return_address;
-                    completed_frame.locals.fill(RuntimeValue::Nil);
-                    self.frame_pool.push(completed_frame.locals);
                     self.stack.push(return_value);
                 }
             }
+
             if let Some(RuntimeValue::Error(_)) = self.stack.last() {
                 if let Some(RuntimeValue::Error(msg)) = self.stack.pop() {
-                    return Err(msg); // Exits the interpreter loop cleanly with custom message
+                    return Err(*msg);
                 }
             }
         }
